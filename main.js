@@ -4,9 +4,23 @@ const fs = require('fs');
 const Store = require('electron-store');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegPath = require('ffmpeg-static');
-const ffprobePath = require('ffprobe-static').path;
+const ffprobeStaticPath = require('ffprobe-static').path;
+const os = require('os');
+const { renderGallery } = require('./src/galleryRender');
 
-ffmpeg.setFfmpegPath(ffmpegPath);
+// In the installed app the FFmpeg programs live in app.asar.unpacked (see
+// forge.config.js). Use that copy when it exists, so they can be started.
+function unpacked(p) {
+  try {
+    const alt = p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+    if (alt !== p && fs.existsSync(alt)) return alt;
+  } catch (_) {}
+  return p;
+}
+const ffmpegBin = unpacked(ffmpegPath);
+const ffprobePath = unpacked(ffprobeStaticPath);
+
+ffmpeg.setFfmpegPath(ffmpegBin);
 ffmpeg.setFfprobePath(ffprobePath);
 
 const store = new Store();
@@ -211,6 +225,134 @@ ipcMain.handle('desktop:render-video', async (event, job) => {
   } catch (err) {
     return { success: false, error: err.message };
   }
+});
+
+// --- Clip Gallery videos (jutoka.com/clip-gallery) -----------------------
+// The Clip Gallery page sends the song, the picked clips and the lyrics here,
+// and FFmpeg makes the video on this computer instead of in the browser.
+const galleryJobs = new Map();
+
+function fromJutoka(event) {
+  try {
+    const u = new URL(event.senderFrame ? event.senderFrame.url : event.sender.getURL());
+    return u.protocol === 'https:' && (u.hostname === 'jutoka.com' || u.hostname.endsWith('.jutoka.com'));
+  } catch (_) {
+    return false;
+  }
+}
+
+function okMediaUrl(raw) {
+  try {
+    const u = new URL(String(raw));
+    return u.protocol === 'https:' && (u.hostname === 'pixabay.com' || u.hostname.endsWith('.pixabay.com'));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function downloadTo(url, file, signal) {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`download failed (${res.status})`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 500 * 1024 * 1024) throw new Error('file too big');
+  fs.writeFileSync(file, buf);
+}
+
+function extFrom(name, fallback) {
+  const m = /\.([a-z0-9]{2,5})$/i.exec(String(name || ''));
+  return m ? m[1].toLowerCase() : fallback;
+}
+
+ipcMain.handle('desktop:render-gallery', async (event, job) => {
+  if (!fromJutoka(event)) return { success: false, error: 'Not allowed from this page.' };
+  const jobId = String((job && job.jobId) || Date.now());
+  const ctrl = new AbortController();
+  galleryJobs.set(jobId, ctrl);
+  const send = (message, fraction) => {
+    try { event.sender.send('gallery:progress', { jobId, message, fraction }); } catch (_) {}
+  };
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jutoka-gallery-'));
+  try {
+    if (!job || !job.song || !job.song.bytes) throw new Error('No song was sent.');
+    const songFile = `song.${extFrom(job.song.name, 'mp3')}`;
+    fs.writeFileSync(path.join(workDir, songFile), Buffer.from(job.song.bytes));
+
+    const items = [];
+    const list = Array.isArray(job.items) ? job.items.slice(0, 20) : [];
+    for (let i = 0; i < list.length; i++) {
+      if (ctrl.signal.aborted) throw new Error('Cancelled');
+      const it = list[i] || {};
+      const type = it.type === 'image' ? 'image' : 'video';
+      send(`Getting clip ${i + 1} of ${list.length}…`, 0.01 + 0.04 * (i / Math.max(1, list.length)));
+      if (it.bytes) {
+        const file = `item_${i}.${extFrom(it.name, type === 'image' ? 'jpg' : 'mp4')}`;
+        fs.writeFileSync(path.join(workDir, file), Buffer.from(it.bytes));
+        items.push({ type, file });
+        continue;
+      }
+      const urls = (Array.isArray(it.urls) ? it.urls : []).filter(okMediaUrl);
+      for (const u of urls) {
+        const file = `item_${i}.${extFrom(new URL(u).pathname, type === 'image' ? 'jpg' : 'mp4')}`;
+        try {
+          await downloadTo(u, path.join(workDir, file), ctrl.signal);
+          items.push({ type, file });
+          break;
+        } catch (e) {
+          if (ctrl.signal.aborted) throw new Error('Cancelled');
+          logToFile('gallery download', e);
+        }
+      }
+    }
+
+    const settings = store.get('settings', {});
+    const outputDir = settings.outputDir || path.join(app.getPath('videos'), 'Jutoka');
+    const safeName = String(job.name || 'clip-video').replace(/[^a-z0-9 _-]+/gi, '').trim().slice(0, 60) || 'clip-video';
+    const outputPath = path.join(outputDir, `${safeName}-clip-video-${Date.now()}.mp4`);
+
+    const result = await renderGallery({
+      ffmpegPath: ffmpegBin,
+      ffprobePath,
+      workDir,
+      songFile,
+      items,
+      cues: Array.isArray(job.cues) ? job.cues : [],
+      outputPath,
+      format: job.format === 'landscape' ? 'landscape' : 'vertical',
+      quality: job.quality === 'sharp' ? 'sharp' : 'light',
+      style: ['bold', 'yellow', 'box'].includes(job.style) ? job.style : 'bold',
+      clipMode: job.clipMode === 'loop' ? 'loop' : 'switch',
+      signal: ctrl.signal,
+      onProgress: send,
+    });
+
+    // Send the file back so the page can play it, unless it is very large.
+    const size = fs.statSync(outputPath).size;
+    const bytes = size <= 400 * 1024 * 1024 ? new Uint8Array(fs.readFileSync(outputPath)) : null;
+    return { success: true, outputPath, bytes, lyricsSkipped: result.lyricsSkipped, width: result.width, height: result.height };
+  } catch (err) {
+    if (ctrl.signal.aborted) return { success: false, error: 'Cancelled', cancelled: true };
+    logToFile('render-gallery', err);
+    return { success: false, error: (err && err.message) || String(err) };
+  } finally {
+    galleryJobs.delete(jobId);
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+ipcMain.handle('desktop:cancel-gallery', (event, jobId) => {
+  const ctrl = galleryJobs.get(String(jobId));
+  if (ctrl) ctrl.abort();
+  return Boolean(ctrl);
+});
+
+ipcMain.handle('desktop:show-in-folder', (event, filePath) => {
+  if (!fromJutoka(event)) return false;
+  const settings = store.get('settings', {});
+  const outputDir = path.resolve(settings.outputDir || path.join(app.getPath('videos'), 'Jutoka'));
+  const target = path.resolve(String(filePath || ''));
+  if (!target.startsWith(outputDir + path.sep) || !fs.existsSync(target)) return false;
+  shell.showItemInFolder(target);
+  return true;
 });
 
 // Render queue handler

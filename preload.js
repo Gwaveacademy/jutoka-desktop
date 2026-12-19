@@ -12,6 +12,17 @@ contextBridge.exposeInMainWorld('jutokaDesktop', {
   onRenderComplete: (callback) => ipcRenderer.on('render:complete', (e, data) => callback(data)),
   onRenderError: (callback) => ipcRenderer.on('render:error', (e, data) => callback(data)),
 
+  // Clip Gallery videos made with FFmpeg on this computer
+  galleryRenderVersion: 1,
+  renderGallery: (job) => ipcRenderer.invoke('desktop:render-gallery', job),
+  cancelGallery: (jobId) => ipcRenderer.invoke('desktop:cancel-gallery', jobId),
+  showInFolder: (filePath) => ipcRenderer.invoke('desktop:show-in-folder', filePath),
+  onGalleryProgress: (callback) => {
+    const handler = (e, data) => callback(data);
+    ipcRenderer.on('gallery:progress', handler);
+    return () => ipcRenderer.removeListener('gallery:progress', handler);
+  },
+
   // Render queue
   getQueue: () => ipcRenderer.invoke('desktop:get-queue'),
   addToQueue: (job) => ipcRenderer.invoke('desktop:add-to-queue', job),
